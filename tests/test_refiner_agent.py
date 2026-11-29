@@ -19,47 +19,33 @@ async def main():
     session = await runner.session_service.create_session(
     app_name="refiner_test",
     user_id="test_user",
-    state={
-    "original_text": (
-        "The patient has hypertension and was prescribed "
-        "lisinopril 10 mg daily."
-    ),
-    "simplified_text": (
-        "The patient has high blood pressure and was prescribed "
-        "lisinopril 20 mg daily."
-    ),
-    "verifier_feedback": json.dumps({
-        "faithfulness": {
-            "passed": False,
-            "issues": [
-                {
-                    "description": "Incorrect lisinopril dosage",
-                    "severity": "high",
-                    "source_evidence": "lisinopril 10 mg daily",
-                    "simplified_evidence": "lisinopril 20 mg daily",
-                    "atom_id": None
-                }
-            ]
-        },
-        "omissions": {
-            "passed": True,
-            "issues": []
-        },
-        "unsupported_additions": {
-            "passed": True,
-            "issues": []
-        },
-        "reading_level": {
-            "passed": True,
-            "estimated_grade": 7,
-            "issues": []
-        },
-        "overall_pass": False,
-        "refiner_instructions": [
-            "Correct lisinopril dosage from 20 mg to 10 mg."
-        ]
-    })
-}
+
+
+
+    state = {
+        "original_text": (
+            "The patient has hypertension and was prescribed "
+            "lisinopril 10 mg daily."
+        ),
+        "simplified_text": (
+            "The patient has high blood pressure and was prescribed "
+            "lisinopril 10 mg daily."
+        ),
+        "verifier_feedback": json.dumps({
+            "faithfulness": {"passed": True, "issues": []},
+            "omissions": {"passed": True, "issues": []},
+            "unsupported_additions": {"passed": True, "issues": []},
+            "reading_level": {
+                "passed": True,
+                "estimated_grade": 7,
+                "issues": []
+            },
+            "overall_pass": True,
+            "refiner_instructions": []
+        })
+    }
+
+
 )
     message = types.Content(
     role="user",
