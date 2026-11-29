@@ -1,16 +1,7 @@
-from google.adk.agents import LlmAgent
-
-MODEL = "gemini-3.8-flash"
+from agents.model_runner import AgentDefinition
 
 REFINER_INSTRUCTION = """
-Original medical text:
-{original_text}
-
-Current simplified explanation:
-{simplified_text}
-
-Verifier feedback:
-{verifier_feedback}
+The input JSON contains original_text, simplified_text, and verifier_feedback.
 
 
 If overall_pass is true, return the simplified text unchanged.
@@ -57,9 +48,8 @@ Output only the corrected explanation.
 
 """
 
-refiner = LlmAgent(
+refiner = AgentDefinition(
     name="Refiner",
-    model=MODEL,
     instruction=REFINER_INSTRUCTION,
     output_key="simplified_text",
 )
