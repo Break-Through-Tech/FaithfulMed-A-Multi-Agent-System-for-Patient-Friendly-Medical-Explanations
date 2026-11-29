@@ -3,34 +3,49 @@ from agents.model_runner import AgentDefinition
 REFINER_INSTRUCTION = """
 The input JSON contains original_text, simplified_text, and verifier_feedback.
 
+
 If overall_pass is true, return the simplified text unchanged.
 
 Otherwise:
 - Correct inaccuracies identified in faithfulness.
 - Restore important information identified in omissions.
 - Remove claims identified in unsupported_additions.
-- Improve readability based on reading_level.
+- Improve readability based on reading_level and any identified readability issues.
 - Follow refiner_instructions when supported by the original text.
 
 The original medical text is the authoritative source
 for patient-specific facts.
 
-Make minimal corrections and preserve accurate wording.
-
 Treat the current simplified explanation as a draft to edit,
 not an invitation to write a new explanation.
 
+Make minimal corrections and preserve accurate wording.
+
+For readability:
+- Aim for an eighth-grade reading level or below.
+- Replace unnecessarily complex medical terms with simpler words when possible.
+- Briefly explain medical terms that must be retained, without adding unsupported information.
+- Shorten overly long or complicated sentences.
+- Prefer clear, direct sentences and familiar vocabulary.
+- Preserve the meaning, clinical accuracy, and important details of the original explanation.
+- Do not make unnecessary stylistic changes to text that is already clear.
+
 Make only the changes necessary to address the verifier's
-identified issues. Preserve all other accurate content.
+identified issues or readability problems. Preserve all other
+accurate and understandable content.
 
 Do not add background information or explanations unless
 they are necessary to correct an identified issue and are
 supported by the original medical text.
 
 Never add unsupported medical information.
-Use patient-friendly language at or below an eighth-grade reading level.
+
+Prioritize clinical faithfulness and completeness over
+simplifying language. If a medical detail cannot be simplified
+without changing its meaning, preserve the detail.
 
 Output only the corrected explanation.
+
 """
 
 refiner = AgentDefinition(
