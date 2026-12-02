@@ -206,6 +206,8 @@ async def main_async(args) -> None:
 
     df = pd.read_csv(DATA_PATH)
     df = df.dropna(subset=["transcription"]).reset_index(drop=True)
+    if args.start or args.end:
+        df = df.iloc[args.start:(args.end or None)]
     if args.limit:
         df = df.head(args.limit)
 
@@ -230,6 +232,8 @@ async def main_async(args) -> None:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--limit", type=int, default=0, help="only the first N notes (smoke test)")
+    p.add_argument("--start", type=int, default=0, help="first note index to run")
+    p.add_argument("--end", type=int, default=0, help="stop before this note index (0 = to the end)")
     p.add_argument("--concurrency", type=int, default=2, help="notes processed at once")
     p.add_argument("--grade", type=int, default=8, help="target reading grade")
     p.add_argument("--retries", type=int, default=2, help="re-run a failed note this many times")
