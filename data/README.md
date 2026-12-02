@@ -8,6 +8,16 @@ Large corpora are git-ignored — download them locally into this folder.
   excerpts, and **human accuracy / evidence-support judgments**. Expert "nuggets" = atomic facts.
 - **Use:** Verifier calibration (human labels), Extractor gold (nuggets), faithfulness evaluation.
   **Evaluation only — 40 questions is too small to train on.**
+- **Local schema used by this project:** `question_id`, `question`,
+  `expert_curated_answer`, `nuggets`, and `machine_generated_answers`. The
+  benchmark maps `machine_generated_answers[*].answer` and its existing
+  yes/no `is_answer_accurate` judgment to Verifier cases, and compares Extractor
+  output on the expert answer with the `nuggets`.
+- The MedAESQA benchmark is pinned to one local-file SHA-256 and fixed question
+  and model IDs in `agents/medaesqa_eval.py`. If the file changes, the frozen
+  benchmark stops with an explicit mismatch instead of silently changing its
+  evaluation set. Its labels judge MedAESQA machine answers, not FaithfulMed
+  outputs.
 - **License:** CC BY 4.0 (cite the *Scientific Data* 2025 paper).
 - **Download:** OSF https://osf.io/ydbzq → save as `data/medaesqa_v1.json`.
 - **Code:** https://github.com/deepaknlp/MedAESQA (see `medaesqa_eval.py`).

@@ -107,6 +107,21 @@ class StepRunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["next_agent"], next_stage)
             self.assertIn("input", result)
             self.assertIn("output", result)
+            self.assertGreaterEqual(
+                result["metrics"]["stage_duration_seconds"],
+                0,
+            )
+
+        extractor_metrics = state["history"][0]["metrics"]
+        self.assertEqual(extractor_metrics["atom_count"], 2)
+        self.assertEqual(extractor_metrics["source_quote_validation"], "passed")
+        simplifier_metrics = state["history"][1]["metrics"]
+        self.assertIn("flesch_kincaid_grade", simplifier_metrics["draft_readability"])
+        readability_metrics = state["history"][2]["metrics"]
+        self.assertEqual(readability_metrics["protected_fact_check"], "passed")
+        verifier_metrics = state["history"][3]["metrics"]
+        self.assertTrue(verifier_metrics["verifier_overall_pass"])
+        self.assertTrue(verifier_metrics["human_review_required"])
 
         self.assertEqual(
             [call[0] for call in calls],
@@ -172,6 +187,8 @@ class StepRunnerTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(refiner_result["next_agent"], "Verifier")
         self.assertEqual(state["candidate"], "The patient reports a cough for three days.")
+        self.assertTrue(refiner_result["metrics"]["verification_pending"])
+        self.assertEqual(refiner_result["metrics"]["word_count_change"], 3)
 
         state, _ = await run_agent_stage(
             "Verifier",

@@ -57,12 +57,75 @@ $env:FAITHFULMED_MODEL = "gemini-3.5-flash-lite"
 ```
 
 Open the localhost URL printed by Gradio (normally `http://127.0.0.1:7860`).
-Use **Run next in sequence** to proceed through Extractor → Simplifier →
-Readability → Verifier, with Refiner inserted when Verifier reports issues.
-Or select and run an individual agent. Each result shows that agent's exact
-input, output, and next handoff. After Refiner, run Verifier again; refinement
-is capped at two runs. Reset starts a fresh sequence. Changing the note or
-settings requires rerunning Extractor to prevent stale inputs.
+On **Run explanation**, enter a note or load one of the local examples, set any
+critical facts and the reading-grade target, then select **Run full workflow**.
+It runs Extractor → Simplifier → Readability → Verifier, adding Refiner and a
+new Verifier pass when needed. The final explanation and review checks appear
+above the expandable agent trace. Use **Advanced: inspect or run individual
+agents** to execute one stage at a time; changing the note or settings in this
+mode requires rerunning Extractor. Refinement is capped at two runs.
+
+The local example picker reads up to eight longer records from each supported
+file in `data/`: `mtsamples_baseline_outputs.csv` (requires `sample_name` and
+`transcription` columns) and `medaesqa_v1.json` (uses
+`expert_curated_answer`). These files are local and git-ignored; see
+[data/README.md](data/README.md) for dataset details and access. MTSamples
+transcriptions are the supported clinical-note examples. MedAESQA entries are
+expert answers to health questions, not patient notes; use them only as
+illustrative text, not as patient records. Synthea FHIR records are not loaded
+by this UI. If no supported files are present, the built-in synthetic note is
+available. Loading a record does not send it to Gemini; clicking a workflow
+button does.
+
+The **Benchmarks** tab runs the synthetic suites (Extractor, Simplifier,
+Readability, Verifier, Refiner, pipeline, and ablations) or the pinned MedAESQA
+evaluation. It makes live Gemini calls; set the API key as above. Set **Case
+limit** to `0` to run every case, or use a positive number for a smaller run.
+The dashboard displays benchmark metadata, scorecards, per-case rows, paired
+baseline comparisons, and a Verifier confusion matrix where applicable. The
+JSON report is saved under `reports/benchmarks/` and offered for download.
+
+The `medaesqa` suite requires the local `data/medaesqa_v1.json` file to match
+the pinned SHA-256 and IDs in `agents/medaesqa_eval.py`. That freezes its 40
+questions, 498 expert nuggets, and 1,200 existing yes/no judgments attached to
+MedAESQA machine answers. A limited run deterministically samples both label
+classes as evenly as the available cases allow; the full run keeps the dataset's
+natural label distribution while evaluating all 1,200 answers and extracting
+nuggets from the 40 expert answers. Extractor metrics are exact nugget matching; Verifier
+metrics include a confusion matrix, precision, recall, F1, accuracy, and
+Cohen's kappa against the dataset labels. The verifier task compares a machine
+answer with the expert-curated answer. These existing judgments do **not**
+rate FaithfulMed-generated clinical-note explanations and are not a substitute
+for a project-specific clinician-reviewed test set.
+Because MedAESQA texts are sent to Gemini during this suite, run it only when
+that data transfer is permitted by your dataset terms and team policy. Try a
+small stratified sample first:
+
+```powershell
+.\.venv\Scripts\python.exe -m agents.run_benchmarks --suite medaesqa --limit 20
+.\.venv\Scripts\python.exe -m agents.run_benchmarks --suite ablations --limit 1
+```
+
+The `ablations` suite runs the same synthetic cases through the single-Simplifier
+baseline, full pipeline, and leave-one-stage-out variants. It reports paired
+required-fact coverage and Flesch-Kincaid grade. The without-Extractor variant
+uses gold atoms (teacher forcing); without-Simplifier sends the source directly
+to Readability. These design details are included in each report because the
+variants are not perfectly symmetric.
+
+The UI's optional cost estimate requires both input and output prices in USD
+per million tokens. Enter the current rates for the selected Gemini model.
+When usage counts are missing, the UI leaves cost unestimated rather than
+assuming zero.
+
+Run metadata records the model, branch/commit, Python version, timestamps,
+elapsed time, benchmark version, and dataset/case fingerprint. Gemini token
+usage and per-call durations are included when the API returns them. The API
+does not provide billing cost in this response; enter both input and output
+prices (USD per million tokens) in the UI to calculate a clearly labeled
+estimate. Confirm current model pricing and cached-token rules with the provider.
+Synthetic results are engineering checks, not clinical validation; phrase-based
+fact coverage can miss valid paraphrases.
 
 Dataset examples are read from this machine and are not sent until an agent is
 run. If MedlinePlus retrieval is enabled, its query is also sent to Gemini for
@@ -79,6 +142,19 @@ ratio. These are complementary estimates, not guarantees; difficult-word ratio
 is not a medical-jargon detector. `assess_candidate` checks protected facts and
 keeps a failed rewrite from silently replacing its input.
 
+The expandable **Agent trace and measurements** panel compares each stage's
+output with its input where applicable. Extractor shows atom counts, categories,
+duplicates, and quote-validation status; Simplifier shows text readability,
+length, and retrieval status; Readability and Refiner show before/after
+readability and length changes; Verifier shows issue counts by category/severity
+and the separate deterministic-check result. Stage duration is measured
+locally. These are diagnostic signals, not proof of factual accuracy: quote
+validation is not Extractor recall, readability formulas do not assess medical
+comprehension, Verifier checks are model judgments, and deterministic checks
+are heuristics. Review the source and final output manually. For agent-quality
+claims, evaluate the same frozen cases against human-labeled facts and compare
+pipeline ablations.
+
 Run the synthetic pipeline or offline tests:
 
 ```powershell
@@ -89,6 +165,40 @@ Run the synthetic pipeline or offline tests:
 The pipeline and handoff tests use injected fake executors and need no Gemini
 key. `python -m agents.evaluate_verifier_cases` runs live synthetic cases and
 uses Gemini API quota.
+
+### Technical benchmark suites
+
+The selectable synthetic benchmark runner evaluates each agent independently
+and compares the full pipeline against a single-Simplifier baseline. Run one
+suite at a time; each performs live Gemini calls and saves a JSON report under
+`reports/benchmarks/`:
+
+```powershell
+.\.venv\Scripts\python.exe -m agents.run_benchmarks --suite extractor
+.\.venv\Scripts\python.exe -m agents.run_benchmarks --suite simplifier
+.\.venv\Scripts\python.exe -m agents.run_benchmarks --suite readability
+.\.venv\Scripts\python.exe -m agents.run_benchmarks --suite verifier
+.\.venv\Scripts\python.exe -m agents.run_benchmarks --suite refiner
+.\.venv\Scripts\python.exe -m agents.run_benchmarks --suite pipeline
+```
+
+Case-based suites accept `--limit 1` for a smaller initial run. The Verifier
+suite includes both issue examples and clean controls; its scorecard reports
+precision, recall, F1, accuracy, Cohen's kappa, and per-category results. The
+Extractor suite reports strict atom precision/recall/F1, category accuracy,
+quote support, and duplicates. Simplifier and Readability report curated key-fact
+coverage and reading metrics. Refiner is rechecked by Verifier. The pipeline
+suite compares readability and key-fact coverage against the same-model,
+single-Simplifier baseline and reports the final automated signals.
+
+These are engineering smoke/calibration benchmarks built from synthetic cases,
+not estimates of clinical performance. Exact phrase coverage can miss valid
+paraphrases, automated issue checks can disagree with clinicians, and a passing
+Verifier is not approval. For research claims, freeze a representative test
+set, annotate it independently with qualified human reviewers, adjudicate
+disagreements, and report the same cases across model/pipeline variants and
+leave-one-agent-out ablations. The offline benchmark metric tests run without
+Gemini: `python -m unittest tests.test_benchmark_metrics -v`.
 
 ---
 

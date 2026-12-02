@@ -3,6 +3,7 @@
 import json
 import os
 from dataclasses import dataclass
+from time import perf_counter
 from typing import Any
 
 from google import genai
@@ -32,6 +33,7 @@ async def execute_agent(
     if not api_key:
         raise RuntimeError("Set GEMINI_API_KEY or GOOGLE_API_KEY before running an agent.")
 
+    started = perf_counter()
     client = genai.Client(api_key=api_key)
     config_options: dict[str, Any] = {
         "system_instruction": (
@@ -59,15 +61,30 @@ async def execute_agent(
     finally:
         await client.aio.aclose()
 
+    usage = getattr(response, "usage_metadata", None)
+    usage_metadata = {
+        "model": agent.model,
+        "duration_seconds": round(perf_counter() - started, 3),
+        "prompt_token_count": getattr(usage, "prompt_token_count", None),
+        "output_token_count": getattr(usage, "candidates_token_count", None),
+        "total_token_count": getattr(usage, "total_token_count", None),
+    }
+
     response_text = response.text
     if not isinstance(response_text, str) or not response_text.strip():
         raise RuntimeError(f"{agent.name} returned an empty response.")
 
     if agent.output_schema is None:
-        return {agent.output_key: response_text.strip()}
+        return {
+            agent.output_key: response_text.strip(),
+            "_usage_metadata": usage_metadata,
+        }
 
     try:
         parsed = agent.output_schema.model_validate_json(response_text)
     except ValueError as exc:
         raise ValueError(f"{agent.name} returned invalid structured output.") from exc
-    return {agent.output_key: parsed.model_dump(mode="json")}
+    return {
+        agent.output_key: parsed.model_dump(mode="json"),
+        "_usage_metadata": usage_metadata,
+    }

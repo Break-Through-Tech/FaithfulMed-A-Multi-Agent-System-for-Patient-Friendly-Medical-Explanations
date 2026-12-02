@@ -15,18 +15,22 @@ class StructuredResponse(BaseModel):
 
 
 class FakeModels:
-    def __init__(self, response_text):
+    def __init__(self, response_text, usage_metadata=None):
         self.response_text = response_text
+        self.usage_metadata = usage_metadata
         self.request: dict[str, Any] | None = None
 
     async def generate_content(self, **kwargs):
         self.request = kwargs
-        return SimpleNamespace(text=self.response_text)
+        return SimpleNamespace(
+            text=self.response_text,
+            usage_metadata=self.usage_metadata,
+        )
 
 
 class FakeAsyncClient:
-    def __init__(self, response_text):
-        self.models = FakeModels(response_text)
+    def __init__(self, response_text, usage_metadata=None):
+        self.models = FakeModels(response_text, usage_metadata)
         self.aio = SimpleNamespace(models=self.models, aclose=self.aclose)
         self.closed = False
 
@@ -36,7 +40,14 @@ class FakeAsyncClient:
 
 class ModelRunnerTests(unittest.IsolatedAsyncioTestCase):
     async def test_runs_direct_sdk_call_and_validates_structured_output(self):
-        client = FakeAsyncClient('{"message": " verified "}')
+        client = FakeAsyncClient(
+            '{"message": " verified "}',
+            SimpleNamespace(
+                prompt_token_count=10,
+                candidates_token_count=3,
+                total_token_count=13,
+            ),
+        )
         agent = AgentDefinition(
             name="test_agent",
             instruction="Return a structured result.",
@@ -49,7 +60,16 @@ class ModelRunnerTests(unittest.IsolatedAsyncioTestCase):
                 result = await execute_agent(agent, {"note": "sample"}, "Check this.")
 
         factory.assert_called_once_with(api_key="test-key")
-        self.assertEqual(result, {"result": {"message": " verified "}})
+        self.assertEqual(result["result"], {"message": " verified "})
+        self.assertEqual(
+            result["_usage_metadata"]["prompt_token_count"],
+            10,
+        )
+        self.assertEqual(
+            result["_usage_metadata"]["output_token_count"],
+            3,
+        )
+        self.assertEqual(result["_usage_metadata"]["model"], "test-model")
         self.assertTrue(client.closed)
         request = client.models.request
         if request is None:
