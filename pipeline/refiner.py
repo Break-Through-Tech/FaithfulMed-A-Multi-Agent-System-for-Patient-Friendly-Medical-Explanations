@@ -143,6 +143,7 @@ def skip_if_fine(callback_context: CallbackContext) -> Optional[types.Content]:
     state["refiner_skipped"] = True
     text = state.get("simplified_text", "")
     state["final_text"] = text
+    state["refine_rounds"] = state.get("refine_rounds", 0) + 1
     return types.Content(role="model", parts=[types.Part(text=text)])
 
 def make_refiner(

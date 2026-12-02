@@ -3,8 +3,8 @@ import json
 from google.adk.runners import InMemoryRunner
 from google.genai import types
 
-from agents.verifier import verifier_agent
-from agents.refiner import refiner
+from pipeline.verifier import verifier_agent
+from pipeline.refiner import refiner
 
 
 MAX_ITERATIONS = 2

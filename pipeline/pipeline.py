@@ -1,14 +1,22 @@
-"""FaithfulMed pipeline: Extractor -> Simplifier -> [Verifier <-> Refiner x<=2]
-(-> optional final Verifier check). The Refiner also handles readability.
+"""FaithfulMed pipeline: Extractor -> Simplifier -> Readability -> [Verifier <-> Refiner x<=2]
+(-> optional final Verifier check).
+
+The team's files stay as they are in this folder and are used here:
+    pipeline/readability.py  -> root_agent (an ADK LlmAgent) is copied and wired in below
+    pipeline/refiner.py      -> REFINER_INSTRUCTION (the prompt) is used by an ADK Refiner agent
+                                built below, because its AgentDefinition is not an ADK agent
+Run from the repo root with:  python -m pipeline.pipeline
 
 build_pipeline() takes flags so the same code runs every ablation:
     use_extractor=False     -> Simplifier gets no atoms (falls back to sentence queries)
+    use_readability=False   -> no separate Readability step
     use_refine_loop=False   -> no Verifier/Refiner loop
 State flag use_rag=False (see run_pipeline) disables retrieval.
 """
 
 import asyncio
 import json
+import re
 import time
 from typing import Any, List, Optional
 
@@ -21,29 +29,38 @@ from google.adk.sessions import InMemorySessionService
 from google.genai import types
 from pydantic import BaseModel, Field
 
+# Relative imports only (no plain-script fallback), so a failed import shows its real error.
+from .extractor import EXTRACTOR_INSTRUCTIONS, MODEL as EXTRACTOR_MODEL, validate_output
+from .simplifier import (
+    ATOMS_KEY, SimplifierOutput, TEMPERATURE, _coerce_atoms, _grade, _user_text,
+    format_context, prepare_verifier_input, retrieve_for_simplifier, simplifier_instruction,
+)
+from .verifier import (
+    MODEL, VERIFIER_INSTRUCTIONS, Issue, VerifierOutput, check_verifier_output, make_verifier_input,
+)
+
 try:
-    from .extractor import EXTRACTOR_INSTRUCTIONS, MODEL as EXTRACTOR_MODEL, validate_output
-    from .simplifier import (
-        ATOMS_KEY, SimplifierOutput, TEMPERATURE, _user_text,
-        prepare_verifier_input, retrieve_for_simplifier, simplifier_instruction,
-    )
-    from .verifier import MODEL, VERIFIER_INSTRUCTIONS, check_verifier_output
-    from .refiner import make_refiner
-    from .simplifier import _coerce_atoms, _grade
-    from .verifier import make_verifier_input
-except ImportError:  # plain script from inside agents/
-    from extractor import EXTRACTOR_INSTRUCTIONS, MODEL as EXTRACTOR_MODEL, validate_output
-    from simplifier import (
-        ATOMS_KEY, SimplifierOutput, TEMPERATURE, _user_text,
-        prepare_verifier_input, retrieve_for_simplifier, simplifier_instruction,
-    )
-    from verifier import MODEL, VERIFIER_INSTRUCTIONS, check_verifier_output
-    from refiner import make_refiner
-    from simplifier import _coerce_atoms, _grade
-    from verifier import make_verifier_input
+    from .readability import root_agent as team_readability_agent
+except ImportError as exc:
+    raise ImportError(
+        "pipeline/readability.py could not be imported. It does "
+        "`from .observability import configure_cloud_observability`, so pipeline/observability.py "
+        "must exist too. Copy it from the teammate who wrote the Readability agent."
+    ) from exc
+
+try:
+    from .refiner import REFINER_INSTRUCTION
+except ImportError as exc:
+    raise ImportError(
+        "pipeline/refiner.py could not be imported. It does "
+        "`from agents.model_runner import AgentDefinition`, so agents/model_runner.py must be "
+        "importable from the repo root."
+    ) from exc
 
 APP_NAME = "faithfulmed"
 LLM_TIMEOUT_MS = 90_000  # fail instead of hanging forever on a stuck model call
+REFINER_MODEL = MODEL    # change here to run the Refiner on a different model
+
 
 # helping with 503 errors
 def _http_options() -> types.HttpOptions:
@@ -60,9 +77,26 @@ def _http_options() -> types.HttpOptions:
     )
 
 
-
 def _load(value: Any) -> Any:
     return json.loads(value) if isinstance(value, str) else value
+
+
+def _clean(text: str) -> str:
+    """Strip whitespace and any stray markdown code fence around model output."""
+    text = text.strip()
+    text = re.sub(r"^```\w*\n", "", text)
+    text = re.sub(r"\n```$", "", text)
+    return text.strip()
+
+
+def _rebuild_verifier_input(state) -> None:
+    """simplified_text changed: re-point the Verifier at the new draft."""
+    state["verifier_input"] = make_verifier_input(
+        original_text=state.get("original_text", ""),
+        simplified_text=state["simplified_text"],
+        clinical_atoms=_coerce_atoms(state.get(ATOMS_KEY)),
+        target_grade_level=_grade(state.get("target_grade_level")),
+    )
 
 
 # ---------------------------------------------------------------------------- Extractor
@@ -135,18 +169,6 @@ def after_simplifier(callback_context: CallbackContext) -> Optional[types.Conten
     return None
 
 
-def rebuild_after_refine(callback_context: CallbackContext) -> None:
-    """Refiner overwrote simplified_text: re-point the Verifier at the new draft."""
-    state = callback_context.state
-    state["refine_rounds"] = state.get("refine_rounds", 0) + 1
-    state["verifier_input"] = make_verifier_input(
-        original_text=state.get("original_text", ""),
-        simplified_text=state["simplified_text"],
-        clinical_atoms=_coerce_atoms(state.get(ATOMS_KEY)),
-        target_grade_level=_grade(state.get("target_grade_level")),
-    )
-
-
 def make_simplifier() -> LlmAgent:
     """Fresh instance each call (an ADK agent can only have one parent)."""
     return LlmAgent(
@@ -166,6 +188,65 @@ def make_simplifier() -> LlmAgent:
     )
 
 
+# --------------------------------------------------------------------------- Readability
+# The team's agent (pipeline/readability.py) is used unchanged. Its prompt is ADK state-templated:
+# each `{key?}` is filled from session state, and a missing key becomes an EMPTY string without an
+# error. prepare_readability() sets every key it reads explicitly:
+#     draft, target_grade, atoms, protected_facts, retrieved_context
+# and it writes its output to state["readability_draft"].
+
+# Extractor atom types whose wording the Readability agent must never change.
+PROTECTED_TYPES = {
+    "medication", "lab_value", "vital_sign", "negative_finding", "follow_up", "treatment",
+}
+
+
+def prepare_readability(callback_context: CallbackContext) -> Optional[types.Content]:
+    """Map this pipeline's state onto the placeholders in the team's Readability prompt."""
+    state = callback_context.state
+    text = state.get("simplified_text", "")
+    grade = _grade(state.get("target_grade_level"))
+    if "fk_grade_before" not in state:
+        state["fk_grade_before"] = textstat.flesch_kincaid_grade(text) if text.strip() else 0.0
+
+    raw_atoms = state.get(ATOMS_KEY) or []
+    state["draft"] = text
+    state["target_grade"] = str(grade)
+    state["atoms"] = "\n".join(f"- {a['concept']}" for a in _coerce_atoms(raw_atoms))
+    state["protected_facts"] = "\n".join(
+        f"- {a['text']}"
+        for a in raw_atoms
+        if isinstance(a, dict) and a.get("type") in PROTECTED_TYPES
+    )
+    state["retrieved_context"] = format_context(state.get("retrieved_chunks") or [])
+    return None
+
+
+def apply_readability(callback_context: CallbackContext) -> Optional[types.Content]:
+    """Copy the Readability output back to simplified_text so the Verifier checks it."""
+    state = callback_context.state
+    text = _clean(state.get("readability_draft") or "")
+    if not text:
+        raise RuntimeError("Readability agent produced no readability_draft.")
+    state["simplified_text"] = text
+    _rebuild_verifier_input(state)
+    return None
+
+
+def make_readability() -> LlmAgent:
+    """Fresh copy of the team's agent (an ADK agent can only have one parent)."""
+    update = {
+        "before_agent_callback": prepare_readability,
+        "after_agent_callback": apply_readability,
+        "include_contents": "none",
+        "generate_content_config": types.GenerateContentConfig(http_options=_http_options()),
+    }
+    clone = getattr(team_readability_agent, "clone", None)
+    if callable(clone):  # newer ADK versions
+        return clone(update=update)
+    return team_readability_agent.model_copy(update={**update, "parent_agent": None})
+
+
 # ----------------------------------------------------------------------------- Verifier
 
 def verifier_instruction(ctx: ReadonlyContext) -> str:
@@ -174,18 +255,24 @@ def verifier_instruction(ctx: ReadonlyContext) -> str:
 
 
 def make_verifier(name: str, output_key: str, escalate_on_pass: bool) -> LlmAgent:
-    try:
-        from .verifier import VerifierOutput
-    except ImportError:
-        from verifier import VerifierOutput
-
     def after(callback_context: CallbackContext) -> Optional[types.Content]:
         raw = _load(callback_context.state.get(output_key))
         if raw is None:
             return None  # call was cancelled or returned nothing
-        
+
         result = check_verifier_output(raw)
         state = callback_context.state
+        fk = textstat.flesch_kincaid_grade(state.get("simplified_text", ""))
+        target = _grade(state.get("target_grade_level"))
+        if fk > target:
+            result.reading_level.passed = False
+            result.reading_level.estimated_grade = fk
+            result.reading_level.issues.append(Issue(
+                description=f"Measured Flesch-Kincaid grade {fk:.1f} is above target {target}.",
+                severity="medium"))
+            result.refiner_instructions.append(
+                "Shorten sentences and use simpler words to reach the target grade. Keep every fact.")
+            result.overall_pass = False
         state[output_key] = result.model_dump()
         fk = textstat.flesch_kincaid_grade(state.get("simplified_text", ""))
         if "fk_grade_before" not in state:
@@ -193,10 +280,7 @@ def make_verifier(name: str, output_key: str, escalate_on_pass: bool) -> LlmAgen
         if not escalate_on_pass:
             state["fk_grade_after"] = fk  # final check: grade of the text actually shown
         if escalate_on_pass and result.overall_pass:
-            # Exit the loop only if the Verifier passed AND the draft is on target;
-            # otherwise the Refiner still has readability work to do.
-            if fk <= _grade(state.get("target_grade_level")):
-                callback_context.actions.escalate = True
+            callback_context.actions.escalate = True  # ends the LoopAgent early
         return None
 
     return LlmAgent(
@@ -214,10 +298,68 @@ def make_verifier(name: str, output_key: str, escalate_on_pass: bool) -> LlmAgen
     )
 
 
+# ------------------------------------------------------------------------------- Refiner
+# The team's prompt (REFINER_INSTRUCTION in pipeline/refiner.py) expects an input JSON with
+# original_text, simplified_text and verifier_feedback, which refiner_instruction() appends.
+
+def refiner_instruction(ctx: ReadonlyContext) -> str:
+    s = ctx.state
+    payload = {
+        "original_text": s.get("original_text", ""),
+        "simplified_text": s.get("simplified_text", ""),
+        "verifier_feedback": _load(s.get("verifier_feedback")) or {},
+    }
+    return REFINER_INSTRUCTION + "\n\nINPUT JSON:\n" + json.dumps(payload, indent=2)
+
+
+def skip_if_passed(callback_context: CallbackContext) -> Optional[types.Content]:
+    """before_agent_callback: nothing flagged -> skip the model call."""
+    state = callback_context.state
+    feedback = _load(state.get("verifier_feedback"))
+    if not feedback or feedback.get("overall_pass"):
+        state["refiner_skipped"] = True
+        text = state.get("simplified_text", "")
+        state["final_text"] = text
+        return types.Content(role="model", parts=[types.Part(text=text)])
+    state["refiner_skipped"] = False
+    return None
+
+
+def apply_refinement(callback_context: CallbackContext) -> Optional[types.Content]:
+    """The Refiner overwrote simplified_text: clean it up and re-point the Verifier at it."""
+    state = callback_context.state
+    if state.get("refiner_skipped"):
+        return None
+    text = _clean(state.get("simplified_text") or "")
+    if not text:
+        raise RuntimeError("Refiner produced no text.")
+    state["simplified_text"] = text
+    state["final_text"] = text
+    state["refine_rounds"] = state.get("refine_rounds", 0) + 1
+    _rebuild_verifier_input(state)
+    return None
+
+
+def make_refiner() -> LlmAgent:
+    """Fresh instance each call (an ADK agent can only have one parent)."""
+    return LlmAgent(
+        name="Refiner",
+        model=REFINER_MODEL,
+        description="Applies the fixes the Verifier flagged, including readability issues.",
+        instruction=refiner_instruction,
+        generate_content_config=types.GenerateContentConfig(http_options=_http_options()),
+        output_key="simplified_text",
+        include_contents="none",
+        before_agent_callback=skip_if_passed,
+        after_agent_callback=apply_refinement,
+    )
+
+
 # ----------------------------------------------------------------------------- Assembly
 
 def build_pipeline(
     use_extractor: bool = True,
+    use_readability: bool = True,
     use_refine_loop: bool = True,
     final_check: bool = True,
     max_iterations: int = 2,
@@ -226,13 +368,15 @@ def build_pipeline(
     if use_extractor:
         steps.append(make_extractor())
     steps.append(make_simplifier())
+    if use_readability:
+        steps.append(make_readability())
     if use_refine_loop:
         steps.append(
             LoopAgent(
                 name="refine_loop",
                 sub_agents=[
                     make_verifier("loop_verifier", "verifier_feedback", escalate_on_pass=True),
-                    make_refiner(on_refined=rebuild_after_refine),
+                    make_refiner(),
                 ],
                 max_iterations=max_iterations,
             )
@@ -266,9 +410,8 @@ async def run_pipeline(
     state = (
         await service.get_session(app_name=APP_NAME, user_id="eval", session_id=session.id)
     ).state
-    simplified = state.get("simplified_text", "")
     return {
-        "final_text": state.get("final_text") or simplified,
+        "final_text": state.get("simplified_text", ""),
         "atoms": state.get(ATOMS_KEY, []),
         "sources_used": state.get("sources_used", []),
         "refine_rounds": state.get("refine_rounds", 0),
